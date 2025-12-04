@@ -3,294 +3,454 @@ import os
 import time
 import sys
 import hashlib
+import re
 from datetime import datetime, timedelta
 
-# --- KONFIGURASI ---
-DB_FILE = "perpus_final_v2.json"
+DB_FILE = "perpus_db.json"
 DENDA_PER_HARI = 5000
 DURASI_PINJAM_DEFAULT = 7
+MAX_BORROW_PER_USER = 5
+MAX_FINE_PER_BOOK = 1000000
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_LOCK_SECONDS = 60
 
-# --- UTILS ---
-class Color:
-    HEADER = '\033[95m'
-    BLUE = '\033[94m'
-    GREEN = '\033[92m'
-    FAIL = '\033[91m'
-    END = '\033[0m'
+def format_rupiah(amount: int) -> str:
+    try:
+        amount = int(amount)
+    except:
+        amount = 0
+    s = f"{amount:,}".replace(',', '.')
+    return f"Rp{s}"
 
-def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
+def is_valid_isbn(isbn: str) -> bool:
+    if not isinstance(isbn, str):
+        return False
+    isbn_clean = isbn.replace('-', '').strip()
+    return isbn_clean.isdigit() and 8 <= len(isbn_clean) <= 13
 
-def hash_pass(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+def safe_int(v, default=0):
+    try:
+        return int(v)
+    except:
+        return default
 
-def format_rupiah(angka):
-    return f"Rp {angka:,}".replace(",", ".")
+class Theme:
+    PRIMARY = '\033[94m'
+    SUCCESS = '\033[92m'
+    WARNING = '\033[93m'
+    ERROR   = '\033[91m'
+    MUTED   = '\033[90m'
+    BOLD    = '\033[1m'
+    RESET   = '\033[0m'
 
-# --- DATABASE ---
+    @staticmethod
+    def clear():
+        os.system('cls' if os.name == 'nt' else 'clear')
+
+    @staticmethod
+    def header(subtitle=""):
+        Theme.clear()
+        print(f"\n{Theme.BOLD}LIBRARY MANAGEMENT SYSTEM{Theme.RESET}")
+        if subtitle:
+            print(f"{Theme.PRIMARY}{subtitle.upper()}{Theme.RESET}")
+        print(f"{Theme.MUTED}─" * 60 + f"{Theme.RESET}")
+
+    @staticmethod
+    def print_menu(options):
+        print("")
+        for key, label in options.items():
+            print(f"  {Theme.MUTED}[{key}]{Theme.RESET}  {label}")
+        print("")
+
+    @staticmethod
+    def table(headers, rows):
+        if not rows:
+            print(f"\n  {Theme.MUTED}No data available.{Theme.RESET}\n")
+            return
+        widths = [len(h) for h in headers]
+        for row in rows:
+            for i, cell in enumerate(row):
+                widths[i] = max(widths[i], len(str(cell)))
+        widths = [w + 2 for w in widths]
+        row_format = "".join([f"{{:<{w}}}" for w in widths])
+        print("")
+        print(f"{Theme.BOLD}{row_format.format(*headers)}{Theme.RESET}")
+        print(f"{Theme.MUTED}{'-' * sum(widths)}{Theme.RESET}")
+        for row in rows:
+            clean_row = [re.sub(r'\033\[[0-9;]*m', '', str(r)) for r in row]
+            print(row_format.format(*clean_row)) 
+        print("")
+
+    @staticmethod
+    def input(label):
+        return input(f"{Theme.PRIMARY}➜ {Theme.RESET}{label}: ")
+
+    @staticmethod
+    def status(msg, type="info"):
+        if type == "success":
+            print(f"\n  {Theme.SUCCESS}✔ {msg}{Theme.RESET}")
+        elif type == "error":
+            print(f"\n  {Theme.ERROR}✖ {msg}{Theme.RESET}")
+        else:
+            print(f"\n  {Theme.PRIMARY}ℹ {msg}{Theme.RESET}")
+        time.sleep(1)
+
+class Buku:
+    def __init__(self, isbn, judul, penulis, stok, dipinjam=0):
+        self.isbn = isbn
+        self.judul = judul
+        self.penulis = penulis
+        self.stok = int(stok)
+        self.dipinjam = int(dipinjam)
+
+    @property
+    def status_display(self):
+        if self.stok > 0:
+            return f"{Theme.SUCCESS}Available{Theme.RESET}"
+        return f"{Theme.MUTED}Out of Stock{Theme.RESET}"
+
+    def to_dict(self):
+        return {
+            "isbn": self.isbn,
+            "judul": self.judul,
+            "penulis": self.penulis,
+            "stok": self.stok,
+            "dipinjam": self.dipinjam
+        }
+
+    def adjust_stock(self, delta):
+        self.stok = max(0, self.stok + int(delta))
+
 class Database:
     def __init__(self):
         self.data = {"users": [], "buku": [], "transaksi": []}
-        self.load_data()
+        self.load()
 
-    def load_data(self):
+    def load(self):
         if os.path.exists(DB_FILE):
             try:
                 with open(DB_FILE, 'r') as f:
-                    self.data = json.load(f)
-            except: self.save_data()
-        else: self.save_data()
+                    raw = json.load(f)
+                    self.data['users'] = raw.get('users', [])
+                    self.data['transaksi'] = raw.get('transaksi', [])
+                    self.data['buku'] = [Buku(**b) for b in raw.get('buku', [])]
+            except:
+                try:
+                    ts = int(time.time())
+                    os.rename(DB_FILE, f"{DB_FILE}.bak.{ts}")
+                except:
+                    pass
+                self.save()
+        else:
+            self.save()
 
-    def save_data(self):
+    def save(self):
+        save_payload = {
+            "users": self.data['users'],
+            "transaksi": self.data['transaksi'],
+            "buku": [b.to_dict() for b in self.data['buku']]
+        }
         with open(DB_FILE, 'w') as f:
-            json.dump(self.data, f, indent=4)
+            json.dump(save_payload, f, indent=4)
 
-# --- SISTEM PERPUSTAKAAN ---
-class Perpustakaan:
+class LibrarySystem:
     def __init__(self):
         self.db = Database()
-        self.active_user = None
+        self.user = None
+        self.login_attempts = {}
 
-    def register(self, username, password, nama, role):
-        if any(u['username'] == username for u in self.db.data['users']):
-            return False, "Username sudah dipakai!"
-        
-        prefix = "ADM" if role == "Pustakawan" else "M"
-        new_id = f"{prefix}{len(self.db.data['users'])+1:03d}"
-        
-        self.db.data['users'].append({
-            "id": new_id,
-            "username": username,
-            "password": hash_pass(password),
-            "nama": nama,
-            "role": role
-        })
-        self.db.save_data()
-        return True, f"Registrasi Berhasil! ID: {new_id}"
+    def _check_lock(self, username):
+        info = self.login_attempts.get(username)
+        if not info:
+            return False
+        count, first_ts = info
+        if count >= LOGIN_MAX_ATTEMPTS and (time.time() - first_ts) < LOGIN_LOCK_SECONDS:
+            return True
+        if (time.time() - first_ts) >= LOGIN_LOCK_SECONDS:
+            self.login_attempts.pop(username, None)
+            return False
+        return False
+
+    def _record_failed_login(self, username):
+        info = self.login_attempts.get(username)
+        if not info:
+            self.login_attempts[username] = [1, time.time()]
+        else:
+            info[0] += 1
 
     def login(self, username, password):
-        hashed = hash_pass(password)
-        for user in self.db.data['users']:
-            if user['username'] == username and user['password'] == hashed:
-                self.active_user = user
-                return True, f"Login Berhasil: {user['nama']}"
-        return False, "Username/Password salah."
+        if self._check_lock(username):
+            return False, f"Too many attempts. Try again after {LOGIN_LOCK_SECONDS} seconds"
+        hashed = hashlib.sha256(password.encode()).hexdigest()
+        for u in self.db.data['users']:
+            if u['username'] == username and u['password'] == hashed:
+                self.user = u
+                self.login_attempts.pop(username, None)
+                return True, f"Welcome back, {u['nama']}"
+        self._record_failed_login(username)
+        return False, "Invalid credentials"
 
-    # --- FITUR PUSTAKAWAN (EDIT) ---
-    def tambah_buku(self, isbn, judul, penulis, stok):
-        # Validasi input buku
-        if not judul.strip() or not isbn.strip():
-            return "Data buku tidak boleh kosong!"
-
-        for b in self.db.data['buku']:
-            if b['isbn'] == isbn:
-                b['stok'] += stok
-                self.db.save_data()
-                return "Stok berhasil ditambahkan."
-        
-        self.db.data['buku'].append({
-            "isbn": isbn, "judul": judul, "penulis": penulis,
-            "stok": stok, "dipinjam": 0
+    def register(self, username, password, nama, role):
+        if not re.match(r'^[A-Za-z0-9_\-]{3,20}$', username):
+            return False, "Username must be 3-20 chars, alphanumeric/_/-"
+        if any(u['username'] == username for u in self.db.data['users']):
+            return False, "Username taken"
+        if len(password) < 6:
+            return False, "Password must be at least 6 characters"
+        uid = f"{'ADM' if role=='Pustakawan' else 'MEM'}{len(self.db.data['users'])+1:03d}"
+        self.db.data['users'].append({
+            "id": uid, "username": username, 
+            "password": hashlib.sha256(password.encode()).hexdigest(),
+            "nama": nama, "role": role
         })
-        self.db.save_data()
-        return "Buku baru berhasil ditambahkan."
+        self.db.save()
+        return True, "Account created successfully"
 
-    # --- FITUR ANGGOTA (TRANSAKSI) ---
-    def pinjam_buku(self, keyword):
-        # [FIX] Validasi Input Kosong agar tidak asal ambil buku pertama
-        if not keyword or not keyword.strip():
-            return False, "Input pencarian tidak boleh kosong!"
+    def add_book(self, isbn, judul, penulis, stok):
+        if not is_valid_isbn(isbn):
+            return "Invalid ISBN format"
+        stok = safe_int(stok, 0)
+        stok = max(0, stok)
+        for b in self.db.data['buku']:
+            if b.isbn == isbn:
+                b.adjust_stock(stok)
+                self.db.save()
+                return f"Stock updated for '{judul}'"
+        self.db.data['buku'].append(Buku(isbn, judul, penulis, stok))
+        self.db.save()
+        return "New book added to catalog"
 
-        if not self.active_user: return False, "Login diperlukan."
+    def find_books(self, keyword):
+        k = (keyword or '').strip()
+        if not k:
+            return []
+        exact_isbn = next((b for b in self.db.data['buku'] if b.isbn == k), None)
+        if exact_isbn:
+            return [exact_isbn]
+        klow = k.lower()
+        matches = [b for b in self.db.data['buku'] if klow in b.judul.lower() or klow in b.penulis.lower()]
+        return matches
 
-        # Cari buku (Logic pencarian diperbaiki)
-        keyword = keyword.lower().strip()
-        target_buku = None
-        
-        for b in self.db.data["buku"]:
-            # Cek ISBN persis ATAU Judul mengandung kata kunci
-            if keyword == b["isbn"].lower() or keyword in b["judul"].lower():
-                target_buku = b
-                break
-        
-        if not target_buku: return False, "Buku tidak ditemukan."
-        if target_buku['stok'] <= 0: return False, "Stok buku habis."
-
-        # Cek duplikasi peminjaman
-        cek_pinjam = [t for t in self.db.data['transaksi'] 
-                      if t['id_user'] == self.active_user['id'] 
-                      and t['isbn'] == target_buku['isbn'] 
-                      and t['status'] == "Dipinjam"]
-        if cek_pinjam: return False, "Anda sedang meminjam buku ini."
-
-        # Proses Pinjam
-        tgl_pinjam = datetime.now()
-        tgl_kembali = tgl_pinjam + timedelta(days=DURASI_PINJAM_DEFAULT)
-        
+    def borrow_book(self, keyword):
+        if not self.user:
+            return False, "Auth required"
+        user_active = [t for t in self.db.data['transaksi'] if t['id_user'] == self.user['id'] and t['status'] == "Active"]
+        if len(user_active) >= MAX_BORROW_PER_USER:
+            return False, f"Borrow limit reached ({MAX_BORROW_PER_USER} books)"
+        matches = self.find_books(keyword)
+        if not matches:
+            return False, "Book not found"
+        if len(matches) > 1:
+            suggestions = ', '.join([f"{m.isbn} ({m.judul[:30]})" for m in matches])
+            return False, f"Multiple matches found. Try one of: {suggestions}"
+        target = matches[0]
+        if target.stok < 1:
+            return False, "Out of stock"
+        active = [t for t in self.db.data['transaksi'] if t['id_user'] == self.user['id'] and t['isbn'] == target.isbn and t['status'] == "Active"]
+        if active:
+            return False, "Already borrowed this book"
+        now = datetime.now()
         trx = {
-            "id_trx": f"T{int(time.time())}",
-            "id_user": self.active_user['id'],
-            "nama_peminjam": self.active_user['nama'],
-            "judul_buku": target_buku['judul'],
-            "isbn": target_buku['isbn'],
-            "tgl_pinjam": tgl_pinjam.strftime("%Y-%m-%d"),
-            "batas_kembali": tgl_kembali.strftime("%Y-%m-%d"),
-            "status": "Dipinjam"
+            "id": f"TRX{int(time.time())}",
+            "id_user": self.user['id'],
+            "user_name": self.user['nama'],
+            "isbn": target.isbn,
+            "title": target.judul,
+            "date_borrow": now.strftime("%Y-%m-%d"),
+            "date_due": (now + timedelta(days=DURASI_PINJAM_DEFAULT)).strftime("%Y-%m-%d"),
+            "status": "Active"
         }
-        
-        target_buku['stok'] -= 1
-        target_buku['dipinjam'] += 1
+        target.stok -= 1
+        target.dipinjam += 1
         self.db.data['transaksi'].append(trx)
-        self.db.save_data()
-        return True, f"Berhasil meminjam '{target_buku['judul']}'"
+        self.db.save()
+        return True, f"Borrowed '{target.judul}'"
 
-    def kembalikan_buku(self, id_trx):
-        if not id_trx or not id_trx.strip():
-            return False, "ID Transaksi tidak boleh kosong."
+    def return_book(self, trx_id):
+        if not self.user:
+            return False, "Auth required"
+        trx = next((t for t in self.db.data['transaksi'] if t['id'] == trx_id), None)
+        if not trx:
+            return False, "Transaction ID not found"
+        if trx.get('status') == "Returned":
+            return False, "Already returned"
+        if self.user['role'] == "Anggota" and trx['id_user'] != self.user['id']:
+            return False, "Access denied"
+        try:
+            due = datetime.strptime(trx['date_due'], "%Y-%m-%d")
+        except:
+            due = datetime.now()
+        overdue_days = (datetime.now() - due).days
+        fine = overdue_days * DENDA_PER_HARI if overdue_days > 0 else 0
+        if fine > MAX_FINE_PER_BOOK:
+            fine = MAX_FINE_PER_BOOK
+        trx['status'] = "Returned"
+        trx['date_return'] = datetime.now().strftime("%Y-%m-%d")
+        trx['fine'] = fine
+        book = next((b for b in self.db.data['buku'] if b.isbn == trx['isbn']), None)
+        if book:
+            book.stok += 1
+            book.dipinjam = max(0, book.dipinjam - 1)
+        self.db.save()
+        msg = f"Fine amount: {format_rupiah(fine)}" if fine > 0 else "No fine applied"
+        return True, f"Return processed. {msg}"
 
-        trx = next((t for t in self.db.data['transaksi'] if t['id_trx'] == id_trx), None)
-        if not trx: return False, "ID Transaksi tidak ditemukan."
-        if trx['status'] == "Selesai": return False, "Sudah dikembalikan sebelumnya."
-        
-        if self.active_user['role'] == "Anggota" and trx['id_user'] != self.active_user['id']:
-             return False, "Akses ditolak. Ini bukan peminjaman Anda."
+    def edit_book(self, isbn, title=None, author=None, stock=None):
+        book = next((b for b in self.db.data['buku'] if b.isbn == isbn), None)
+        if not book:
+            return False, "Book not found"
+        if title:
+            book.judul = title
+        if author:
+            book.penulis = author
+        if stock is not None:
+            book.stok = max(0, safe_int(stock, book.stok))
+        self.db.save()
+        return True, "Book updated"
 
-        # Hitung Denda
-        telat = (datetime.now() - datetime.strptime(trx['batas_kembali'], "%Y-%m-%d")).days
-        denda = telat * DENDA_PER_HARI if telat > 0 else 0
+    def delete_book(self, isbn):
+        idx = next((i for i, b in enumerate(self.db.data['buku']) if b.isbn == isbn), None)
+        if idx is None:
+            return False, "Book not found"
+        active = [t for t in self.db.data['transaksi'] if t['isbn'] == isbn and t['status'] == "Active"]
+        if active:
+            return False, "Cannot delete: active loans exist for this book"
+        self.db.data['buku'].pop(idx)
+        self.db.save()
+        return True, "Book removed"
 
-        trx.update({"status": "Selesai", "tgl_kembali": datetime.now().strftime("%Y-%m-%d"), "denda": denda})
-
-        # Kembalikan Stok
-        buku = next((b for b in self.db.data['buku'] if b['isbn'] == trx['isbn']), None)
-        if buku:
-            buku['stok'] += 1
-            buku['dipinjam'] -= 1
-        
-        self.db.save_data()
-        return True, f"Pengembalian Sukses. Denda: {format_rupiah(denda)}"
-
-# --- CLI ---
-class AppCLI:
+class App:
     def __init__(self):
-        self.app = Perpustakaan()
+        self.sys = LibrarySystem()
 
     def run(self):
         while True:
-            clear_screen()
-            print(f"{Color.HEADER}=== SISTEM PERPUSTAKAAN v2.0 ==={Color.END}")
-            print("1. Login")
-            print("2. Register")
-            print("0. Keluar")
-            p = input(">> ")
-            if p == "1": self.menu_login()
-            elif p == "2": self.menu_register()
-            elif p == "0": break
+            Theme.header("Authentication")
+            Theme.print_menu({"1": "Login", "2": "Register", "0": "Exit"})
+            ch = input("Select action: ")
+            if ch == "1": self.view_login()
+            elif ch == "2": self.view_register()
+            elif ch == "0": sys.exit()
 
-    def menu_register(self):
-        clear_screen()
-        print("--- REGISTER ---")
-        u = input("Username : ")
-        p = input("Password : ")
-        n = input("Nama     : ")
-        print("Role: [1] Pustakawan  [2] Anggota")
-        r = "Pustakawan" if input(">> ") == "1" else "Anggota"
-        
-        sukses, msg = self.app.register(u, p, n, r)
-        print(msg); input()
-
-    def menu_login(self):
-        clear_screen()
-        print("--- LOGIN ---")
-        u = input("Username : ")
-        p = input("Password : ")
-        sukses, msg = self.app.login(u, p)
-        print(msg); time.sleep(1)
-        
-        if sukses:
-            if self.app.active_user['role'] == "Pustakawan": self.dash_admin()
-            else: self.dash_user()
-
-    # --- DASHBOARD ADMIN ---
-    def dash_admin(self):
-        while True:
-            clear_screen()
-            print(f"{Color.HEADER}[ADMIN] {self.app.active_user['nama']}{Color.END}")
-            print("1. Tambah Buku / Stok")
-            print("2. Lihat Katalog")
-            print("3. Riwayat Transaksi")
-            print("0. Logout")
-            p = input(">> ")
-            
-            if p == "1":
-                i = input("ISBN    : ")
-                j = input("Judul   : ")
-                pn = input("Penulis : ")
-                try:
-                    s = int(input("Stok    : "))
-                    print(self.app.tambah_buku(i, j, pn, s))
-                except: print("Stok harus angka.")
-                input("Enter...")
-            elif p == "2": self.tampil_katalog()
-            elif p == "3":
-                print("\n--- SEMUA TRANSAKSI ---")
-                for t in self.app.db.data['transaksi']:
-                    print(f"[{t['id_trx']}] {t['nama_peminjam']} - {t['judul_buku']} ({t['status']})")
-                input("Enter...")
-            elif p == "0": break
-
-    # --- DASHBOARD USER ---
-    def dash_user(self):
-        while True:
-            clear_screen()
-            print(f"{Color.HEADER}[ANGGOTA] {self.app.active_user['nama']}{Color.END}")
-            print("1. Lihat Katalog Buku")  # Menu khusus lihat buku
-            print("2. Pinjam Buku")
-            print("3. Kembalikan Buku")
-            print("4. Status Pinjaman Saya")
-            print("0. Logout")
-            p = input(">> ")
-
-            if p == "1":
-                self.tampil_katalog() # Hanya menampilkan, tidak ada opsi edit
-            
-            elif p == "2":
-                print("\n--- PINJAM BUKU ---")
-                # Tampilkan list singkat biar user tau mau ngetik apa
-                for b in self.app.db.data['buku']:
-                    if b['stok'] > 0: print(f"- {b['judul']}")
-                
-                print("\n(Ketik judul buku atau ISBN)")
-                k = input("Cari Buku: ")
-                sukses, msg = self.app.pinjam_buku(k)
-                print(f"{Color.GREEN if sukses else Color.FAIL}{msg}{Color.END}")
-                input("Enter...")
-
-            elif p == "3":
-                id_t = input("Masukkan ID Transaksi (lihat di menu 4): ")
-                sukses, msg = self.app.kembalikan_buku(id_t)
-                print(msg); input("Enter...")
-
-            elif p == "4":
-                print("\n--- PINJAMAN SAYA ---")
-                saya = self.app.active_user['id']
-                for t in self.app.db.data['transaksi']:
-                    if t['id_user'] == saya:
-                        print(f"[{t['id_trx']}] {t['judul_buku']} | Batas: {t['batas_kembali']} | Status: {t['status']}")
-                input("Enter...")
-
-            elif p == "0": break
-
-    def tampil_katalog(self):
-        print("\n--- KATALOG PERPUSTAKAAN ---")
-        if not self.app.db.data['buku']:
-            print("Belum ada buku.")
+    def view_login(self):
+        Theme.header("Login")
+        u = Theme.input("Username")
+        p = Theme.input("Password")
+        ok, msg = self.sys.login(u, p)
+        if ok:
+            Theme.status(msg, "success")
+            if self.sys.user['role'] == "Pustakawan": self.dashboard_admin()
+            else: self.dashboard_member()
         else:
-            print(f"{'ISBN':<10} | {'JUDUL':<30} | {'PENULIS':<20} | {'STOK'}")
-            print("-" * 70)
-            for b in self.app.db.data['buku']:
-                print(f"{b['isbn']:<10} | {b['judul'][:30]:<30} | {b['penulis'][:20]:<20} | {b['stok']}")
-        input("\nTekan Enter kembali...")
+            Theme.status(msg, "error")
+
+    def view_register(self):
+        Theme.header("New Account")
+        u = Theme.input("Username")
+        p = Theme.input("Password")
+        p2 = Theme.input("Confirm Password")
+        if p != p2:
+            Theme.status("Passwords do not match", "error")
+            return
+        n = Theme.input("Full Name")
+        print(f"\n{Theme.MUTED}Role Selection:{Theme.RESET} [1] Librarian  [2] Member")
+        r = "Pustakawan" if input("Select: ") == "1" else "Anggota"
+        ok, msg = self.sys.register(u, p, n, r)
+        Theme.status(msg, "success" if ok else "error")
+
+    def dashboard_admin(self):
+        while True:
+            Theme.header(f"Admin Dashboard • {self.sys.user['nama']}")
+            Theme.print_menu({
+                "1": "Add Book Inventory",
+                "2": "Catalog View",
+                "3": "All Transactions",
+                "4": "Edit / Delete Book",
+                "0": "Logout"
+            })
+            ch = input("Navigate: ")
+            if ch == "1":
+                Theme.header("Inventory Management")
+                i = Theme.input("ISBN")
+                j = Theme.input("Title")
+                a = Theme.input("Author")
+                try:
+                    s = int(Theme.input("Stock Qty"))
+                    msg = self.sys.add_book(i, j, a, s)
+                    Theme.status(msg, "success" if msg.startswith(('New book', 'Stock updated')) else "error")
+                except:
+                    Theme.status("Invalid quantity", "error")
+            elif ch == "2": self.render_catalog()
+            elif ch == "3":
+                Theme.header("Transaction Logs")
+                data = []
+                for t in self.sys.db.data['transaksi']:
+                    st = f"{Theme.SUCCESS}Done{Theme.RESET}" if t['status'] == "Returned" else f"{Theme.WARNING}Active{Theme.RESET}"
+                    data.append([t['id'], t['user_name'], t['title'][:20], t.get('date_due',''), st])
+                Theme.table(["ID", "Borrower", "Book", "Due Date", "Status"], data)
+                input("\nPress Enter...")
+            elif ch == "4":
+                Theme.header("Edit/Delete Book")
+                self.render_catalog()
+                isbn = Theme.input("ISBN to edit/delete (exact)")
+                print("[1] Edit  [2] Delete  [0] Cancel")
+                act = input("Select: ")
+                if act == "1":
+                    title = Theme.input("New Title (leave blank to keep)")
+                    author = Theme.input("New Author (leave blank to keep)")
+                    stock_in = Theme.input("New Stock (leave blank to keep)")
+                    stock = None if stock_in.strip()=='' else stock_in
+                    ok, msg = self.sys.edit_book(isbn, title or None, author or None, stock)
+                    Theme.status(msg, "success" if ok else "error")
+                elif act == "2":
+                    ok, msg = self.sys.delete_book(isbn)
+                    Theme.status(msg, "success" if ok else "error")
+            elif ch == "0": break
+
+    def dashboard_member(self):
+        while True:
+            Theme.header(f"Member Area • {self.sys.user['nama']}")
+            Theme.print_menu({
+                "1": "Browse Catalog",
+                "2": "Borrow Book",
+                "3": "Return Book",
+                "4": "My Loans",
+                "0": "Logout"
+            })
+            ch = input("Navigate: ")
+            if ch == "1": self.render_catalog()
+            elif ch == "2":
+                Theme.header("Borrowing")
+                k = Theme.input("Search (Title/ISBN)")
+                ok, msg = self.sys.borrow_book(k)
+                Theme.status(msg, "success" if ok else "error")
+            elif ch == "3":
+                Theme.header("Returning")
+                tid = Theme.input("Transaction ID")
+                ok, msg = self.sys.return_book(tid)
+                Theme.status(msg, "success" if ok else "error")
+            elif ch == "4":
+                Theme.header("Active Loans")
+                data = []
+                uid = self.sys.user['id']
+                for t in self.sys.db.data['transaksi']:
+                    if t['id_user'] == uid:
+                        st = f"{Theme.SUCCESS}Returned{Theme.RESET}" if t['status'] == "Returned" else f"{Theme.WARNING}Active{Theme.RESET}"
+                        data.append([t['id'], t['title'], t.get('date_due',''), st])
+                Theme.table(["ID", "Book Title", "Due Date", "Status"], data)
+                input("\nPress Enter...")
+            elif ch == "0": break
+
+    def render_catalog(self):
+        Theme.header("Library Catalog")
+        data = []
+        for b in self.sys.db.data['buku']:
+            data.append([b.isbn, b.judul, b.penulis, str(b.stok), b.status_display])
+        Theme.table(["ISBN", "Title", "Author", "Qty", "Status"], data)
+        input("\nPress Enter...")
 
 if __name__ == "__main__":
-    AppCLI().run()
+    try:
+        App().run()
+    except KeyboardInterrupt:
+        print("\nBye.")

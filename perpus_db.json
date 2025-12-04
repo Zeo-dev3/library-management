@@ -1,0 +1,48 @@
+{
+    "users": [
+        {
+            "id": "ADM001",
+            "username": "nanda",
+            "password": "4a2c7c19cbbc940f08c5388214585ce9c35c75e39038ef4e9d32c9cff07f6dc3",
+            "nama": "nanda lemon",
+            "role": "Pustakawan"
+        },
+        {
+            "id": "MEM002",
+            "username": "pengguna",
+            "password": "2a405317980b0a02fa56c99a1d1117b542cdf52bb3ffecb5463d61a4d27fae09",
+            "nama": "pengguna whatsapp",
+            "role": "Anggota"
+        }
+    ],
+    "transaksi": [
+        {
+            "id": "TRX1764754751",
+            "id_user": "MEM002",
+            "user_name": "pengguna whatsapp",
+            "isbn": "9786234003949",
+            "title": "Metamorphosis",
+            "date_borrow": "2025-12-03",
+            "date_due": "2025-12-10",
+            "status": "Returned",
+            "date_return": "2025-12-03",
+            "fine": 0
+        }
+    ],
+    "buku": [
+        {
+            "isbn": "9786234003949",
+            "judul": "Metamorphosis",
+            "penulis": "Franz Kafka",
+            "stok": 21,
+            "dipinjam": 0
+        },
+        {
+            "isbn": "9789815266290",
+            "judul": "White Nights and Other Stories",
+            "penulis": "Fyodor Dostoyevsky",
+            "stok": 3,
+            "dipinjam": 0
+        }
+    ]
+}
